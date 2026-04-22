@@ -164,9 +164,22 @@ here, the chain collapses to:
       required for `embed.FS`, see commit `fb60c37`)
 - [x] Regenerated provider compiles clean against the current Waldur
       OpenAPI schema
-- [ ] Generator template fix implemented
-- [ ] Provider regenerated with fix
+- [x] **Generator template fix implemented** (commit `7617dc9` — post-create
+      dispatch block added to both `standard` and `order` plugin
+      templates)
+- [x] Provider regenerated with fix; post-create dispatch verified in
+      generated `resource.go` for both instance (actions:
+      `update_floating_ips`, `update_ports`, `update_security_groups`)
+      and port (`update_security_groups`)
+- [ ] Schema gap: nested `url` attribute inside action-backed
+      collections (e.g. `security_groups[*].url`) is still `Computed`
+      only, so writing `security_groups = [{ url = "..." }]` in HCL is
+      not yet possible. The `config.yaml` already supports nested
+      overrides (see the `openstack_security_group` resource's
+      `rules.*` overrides for a working example); the next step is to
+      add similar overrides for the action-backed collection fields.
 - [ ] End-to-end test: single `terraform apply` produces reachable VM
+      (depends on the schema gap above being closed)
 
 This document will be updated as each box is checked.
 
