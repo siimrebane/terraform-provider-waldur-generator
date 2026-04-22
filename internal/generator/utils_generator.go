@@ -22,7 +22,7 @@ func (g *Generator) generateSharedUtils() error {
 	for _, t := range templates {
 		err := g.RenderTemplate(
 			t.tmplName,
-			[]string{filepath.Join("templates", t.tmplName)},
+			[]string{"templates/" + t.tmplName},
 			nil,
 			outputDir,
 			t.fileName,
