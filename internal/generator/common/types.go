@@ -48,6 +48,14 @@ type FieldInfo struct {
 	JsonTag       string // Custom JSON tag (optional)
 	HasDefault    bool   // Whether field has a default value in OpenAPI schema
 	UnknownIfNull bool   // Whether to use UnknownIfNull plan modifier
+
+	// OverrideWritable is set by config.yaml set_fields overrides
+	// (specifically when override.Optional or override.Required is true)
+	// to signal that a field is intentionally writable even if it appears
+	// read-only in the OpenAPI response schema or is output-only in a
+	// merged view. Merge steps must not force ReadOnly=true on such
+	// fields.
+	OverrideWritable bool
 }
 
 // ResourceData holds all data required to generate resource/sdk code

@@ -148,6 +148,20 @@ resources:
         operation: "openstack_instances_update_floating_ips"
         param: "floating_ips"
         compare_key: "floating_ips"
+    set_fields:
+      # security_groups is applied after create via the
+      # update_security_groups action. Its nested fields appear readOnly
+      # in the response schema, but the user needs to write them in HCL
+      # (at minimum url) to reference existing security groups:
+      #   security_groups = [{ url = "https://.../ssh/" }, ...]
+      # These overrides make the nested attributes writable so the
+      # post-create action dispatch has something to send.
+      security_groups.url:
+        optional: true
+        computed: true
+      security_groups.name:
+        optional: true
+        computed: true
     actions:
       - "start"
       - "stop"
@@ -248,6 +262,17 @@ resources:
         operation: "openstack_ports_update_security_groups"
         param: "security_groups"
         compare_key: "security_groups"
+    set_fields:
+      # Same rationale as on openstack_instance: the port-level
+      # update_security_groups action is the one that cascades to
+      # Neutron, so the user needs to be able to write
+      # security_groups = [{ url = "..." }] in HCL against the port.
+      security_groups.url:
+        optional: true
+        computed: true
+      security_groups.name:
+        optional: true
+        computed: true
     actions:
       - "enable_port"
       - "disable_port"

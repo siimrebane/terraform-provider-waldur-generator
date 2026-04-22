@@ -171,15 +171,26 @@ here, the chain collapses to:
       generated `resource.go` for both instance (actions:
       `update_floating_ips`, `update_ports`, `update_security_groups`)
       and port (`update_security_groups`)
-- [ ] Schema gap: nested `url` attribute inside action-backed
-      collections (e.g. `security_groups[*].url`) is still `Computed`
-      only, so writing `security_groups = [{ url = "..." }]` in HCL is
-      not yet possible. The `config.yaml` already supports nested
-      overrides (see the `openstack_security_group` resource's
-      `rules.*` overrides for a working example); the next step is to
-      add similar overrides for the action-backed collection fields.
+- [~] Schema gap partially addressed. Added:
+      * `OverrideWritable` flag on `FieldInfo` that the extraction sets
+        when a config override has `optional: true` or `required: true`
+      * Extraction now clears `ReadOnly` when Optional/Required override
+        is set
+      * Order-plugin merge (`mergeOrderedFieldsRecursive`) now preserves
+        `OverrideWritable` fields from being forced to ReadOnly when
+        they appear only in output
+      * `config.yaml` overrides added for `security_groups.url` and
+        `security_groups.name` on both `openstack_instance` and
+        `openstack_port`
+      Verified at the modelFields level (just before template render)
+      that `security_groups[*].url` now has `ReadOnly=false`,
+      `OverrideWritable=true`, `ServerComputed=true`. However, the
+      generated schema still emits `Computed: true` (no `Optional: true`)
+      for this field — there is one more `ReadOnly`-forcing path in the
+      rendering pipeline that has not yet been identified. The fix is
+      structurally in place; one more site needs tracing.
 - [ ] End-to-end test: single `terraform apply` produces reachable VM
-      (depends on the schema gap above being closed)
+      (depends on the last schema render path being fixed)
 
 This document will be updated as each box is checked.
 

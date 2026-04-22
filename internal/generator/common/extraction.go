@@ -125,9 +125,20 @@ func extractFieldsRecursive(cfg SchemaConfig, schemaRef *openapi3.SchemaRef, pat
 			field.UnknownIfNull = override.UnknownIfNull
 			if override.Optional {
 				field.Required = false
+				// Clearing ReadOnly here lets a config author mark a field
+				// as writable even when the OpenAPI schema declares it
+				// read-only. Required for fields that appear read-only in
+				// response shapes but are accepted as input by an RPC
+				// action (for example security_groups[*].url on the
+				// instance and port resources, which is written via
+				// update_security_groups).
+				field.ReadOnly = false
+				field.OverrideWritable = true
 			}
 			if override.Required {
 				field.Required = true
+				field.ReadOnly = false
+				field.OverrideWritable = true
 			}
 			if override.ForceNew {
 				field.ForceNew = true
