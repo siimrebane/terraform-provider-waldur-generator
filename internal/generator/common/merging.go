@@ -20,7 +20,10 @@ func MergeFields(primary, secondary []FieldInfo) []FieldInfo {
 			// Preserve IsPathParam from primary - path params should keep their Required state
 			if existing.IsPathParam {
 				existing.ReadOnly = false // Path params are always writable
-			} else if f.ReadOnly {
+			} else if f.ReadOnly && !existing.OverrideWritable {
+				// Respect OverrideWritable: a config override explicitly
+				// marked this field as writable, so do not let a secondary
+				// (e.g. data source) source clobber it back to ReadOnly.
 				existing.ReadOnly = true
 			}
 			if f.ServerComputed {
