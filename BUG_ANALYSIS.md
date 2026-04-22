@@ -18,6 +18,54 @@ The generator already knows these fields are action-backed — they are
 declared as `update_actions` in `config.yaml`. The generated `Update`
 function handles them correctly. The generated `Create` function does not.
 
+## The two relevant API actions (both work, both matter)
+
+Waldur exposes two separate `update_security_groups` endpoints, modelled
+as separate actions in `config.yaml`:
+
+1. **`POST /api/openstack-instances/{uuid}/update_security_groups/`** —
+   updates the instance-level security-group association. This is the
+   action on the instance resource. It updates the Waldur instance record.
+2. **`POST /api/openstack-ports/{uuid}/update_security_groups/`** —
+   updates the port-level security groups. This is the action on the port
+   resource and it is the one that actually cascades to the underlying
+   Neutron port, which is what enforces reachability.
+
+Both return `202 scheduled` and both work. The distinction matters because
+Neutron enforces security groups at the port level, so reaching a VM
+requires the **port-level** action to have run. The instance-level action
+on its own is not sufficient for reachability.
+
+Confirmed by direct API calls on 2026-04-22 against `minu.etais.ee`: after
+the port-level action was called with ssh + web, the port's response body
+showed the groups attached and SSH came up immediately.
+
+## Where the generator falls short
+
+The generated Update function (see `plugins/standard/resource.tmpl` lines
+211–253) walks `UpdateActions`, diffs the field against state, and calls
+the corresponding RPC when the field changed. That path is complete and
+works.
+
+The generated Create function (same template, lines 31–127) has **no
+equivalent loop**. After `r.client.Create(...)` returns, there is no
+iteration over `UpdateActions` to apply action-backed fields that the user
+specified in the plan.
+
+Result for a fresh `terraform apply` that specifies `security_groups` on
+an instance or port:
+
+- the field is accepted by the schema because the outer attribute is
+  `Optional + Computed`,
+- it is not part of the create request body (correct — the create
+  operation does not accept it there),
+- and it is never applied via the post-create action because the
+  generator does not emit that call.
+
+The user is left with a VM that has no port-level security groups, and
+the platform has to issue the action call out-of-band (another tool, the
+Waldur web UI, or the admin UI). Exactly what we observed on 2026-04-22.
+
 ## Reproduction
 
 **Terraform configuration:**
@@ -32,78 +80,33 @@ resource "waldur_openstack_instance" "vm" {
 
   # ... subnet, floating_ips, ssh_public_key ...
 
-  # This block is accepted by schema validation but NEVER applied.
-  # No error, no warning, silently discarded at create time.
-  # (Security groups here would be intended to allow SSH + HTTP.)
+  # This block is accepted by schema validation but never applied.
+  # No error, no warning — silently discarded at create time.
 }
 ```
 
-There is in fact no way to specify `security_groups` at create time through
-the current schema for the nested set — the nested attribute `url` is pure
-`Computed` (see `CalculateSchemaStatusRecursive` in `internal/generator/common/schema.go`).
-So the user experience is:
+The nested `security_groups` attribute is generated as a Set whose
+nested `url` field is pure `Computed` (see `CalculateSchemaStatusRecursive`
+in `internal/generator/common/schema.go`). So even attempting to write it
+from HCL is awkward today:
 
-- Case A: user omits `security_groups` — VM is created with only `default`, nothing reachable.
-- Case B: user tries to write `security_groups = [{ url = ... }]` — schema rejects the write because nested `url` is Computed.
-
-Either way, the user needs a second, manual step to attach security groups.
-
-## Observed behaviour against ETAIS
-
-Deployed against the real `minu.etais.ee` Waldur instance with provider
-v0.0.8 on 2026-04-22:
-
-1. `terraform apply` provisions the VM. Floating IP assigned.
-2. VM is unreachable — all ingress ports filtered (22, 80, ping).
-3. `GET /api/openstack-instances/<uuid>/` → `security_groups: []`.
-4. `POST /api/openstack-instances/<uuid>/update_security_groups/` with ssh + web → `202 scheduled`. Instance-level record updates.
-5. **But** `GET /api/openstack-ports/<port-uuid>/` → `security_groups: []` still.
-6. VM still unreachable.
-7. In the Waldur web UI, the `Security groups` tab on the VM has two sub-tabs: **Resource** and **`192.168.42.110`** (the port IP).
-   The Resource tab shows the groups attached. The port-IP tab is empty.
-8. Attaching the groups explicitly on the port-IP tab in the UI finally propagates to Neutron and SSH becomes reachable.
-
-So the bug is **two-layered**:
-
-- Layer 1: the instance-level `update_security_groups` action works but only updates the Waldur instance record, not the underlying Neutron port.
-- Layer 2: Neutron enforces at the port level. Security groups must be set on the port resource separately. The provider has no port-level security-group support at create time either.
-
-## Root cause in the generator
-
-The generator already models action-backed fields correctly for update:
-
-```yaml
-# config.yaml (lines 140-146)
-- name: "openstack_instance"
-  base_operation_id: "openstack_instances"
-  update_actions:
-    update_security_groups:
-      operation: "openstack_instances_update_security_groups"
-      param: "security_groups"
-      compare_key: "security_groups"
-```
-
-The generated Update function (see `plugins/standard/resource.tmpl` lines
-211–253) walks `UpdateActions`, diffs the field against state, and calls
-the corresponding RPC when the field changed.
-
-The generated Create function (same template, lines 31–127) has **no
-equivalent loop**. After `r.client.Create(...)` returns, there is no
-iteration over `UpdateActions` to apply action-backed fields that the user
-specified in the plan.
-
-Result: the field is accepted by the schema (because the outer attribute is
-`Optional + Computed`), but it is never part of the create request body
-(correct — the API does not accept it there) and is never applied via the
-action afterwards (the generator does not emit that call).
+- Case A: user omits `security_groups` — VM is created with only the
+  tenant's `default` group on the port, nothing reachable on 22/80/ICMP.
+- Case B: user writes `security_groups = [{ url = ... }]` — the schema
+  may reject the write because nested `url` is `Computed`. Fixing the
+  nested attribute to `Optional + Computed` is a separate concern from
+  the Create-path fix but the two are related: once Create knows how to
+  apply action-backed fields, the nested attributes that feed those
+  actions need to be writable.
 
 ## Proposed fix
 
 After a successful Create, iterate over `UpdateActions` and invoke each
 action whose corresponding field is set in the plan (not null, not
-unknown). Essentially, lift lines 211–253 out of `resource_update` into a
-reusable block, and invoke it at the end of `resource_create` before state
-is written back.
+unknown). Essentially, lift the action-dispatch block out of
+`resource_update` (lines 211–253) into a reusable template block, and
+invoke it at the end of `resource_create` just before the final state
+write.
 
 Pseudocode of the intended generated output:
 
@@ -127,16 +130,10 @@ if !data.SecurityGroups.IsNull() && !data.SecurityGroups.IsUnknown() {
 This keeps the fix entirely in the generator layer — no provider
 hand-edits, no configuration changes. Regenerate, rebuild, republish.
 
-## Additional fix needed at the port level
-
-Even after the instance-level action is called, the Neutron port still has
-`security_groups: []` because the Waldur instance-level action does not
-cascade to the port. The port resource also has `update_security_groups`
-declared in `config.yaml` (lines 247–250). So a complete fix also requires
-that the port resource's Create emit its own `update_security_groups` call
-for any security groups the user attached to the port.
-
-This is the same generator fix as above, applied to the port resource.
+The same template fix applies to every resource in `config.yaml` that
+declares `update_actions`. The instance and the port are the two that
+matter for reachability, but `floating_ips`, `ports`, tenant
+`push_security_groups`, etc. all benefit from the same change.
 
 ## Why this matters for teaching IaC
 
@@ -145,28 +142,28 @@ student writes what looks like correct configuration. Terraform accepts
 it. The API accepts it. The VM appears. And it does not work, with no
 error to grep for. The student has no diagnostic foothold.
 
-The ETAIS teaching platform currently papers over this by using the
-`update_security_groups` API call post-apply, but even that does not work
-at the Neutron port level — confirmed during pre-defence testing on
-2026-04-22. The complete workaround chain today is:
-
-1. Terraform ignores `security_groups` at create.
-2. API action on instance returns 202 but does not cascade to port.
-3. Attach via Waldur web UI on the port-specific tab manually.
-
-With the generator fix described here, the chain collapses to:
+The ETAIS teaching platform today relies on out-of-band calls to the
+port-level `update_security_groups` action to make VMs reachable — either
+through Waldur's web UI, through an admin tool, or through a direct
+`curl` against the port-level endpoint. With the generator fix described
+here, the chain collapses to:
 
 1. Terraform emits `security_groups` in plan.
-2. Generator-emitted code applies them via the correct per-resource action.
-3. Done.
+2. Generator-emitted code applies them via the per-resource action
+   (including the port-level one on each port the instance created).
+3. Done — single `terraform apply`, reachable VM.
 
 ## Status
 
 - [x] Root cause identified in generator templates
 - [x] Reproduction confirmed against ETAIS (2026-04-22)
-- [x] Port-level behaviour verified separately
-- [x] Generator builds and runs on Windows (one path-separator fix required for `embed.FS`, see commit `fb60c37`)
-- [x] Regenerated provider compiles clean against the current Waldur OpenAPI schema
+- [x] Both API actions (instance-level and port-level) tested directly —
+      both return `202` and work, they just update different layers.
+      The port-level action is what affects reachability.
+- [x] Generator builds and runs on Windows (one path-separator fix
+      required for `embed.FS`, see commit `fb60c37`)
+- [x] Regenerated provider compiles clean against the current Waldur
+      OpenAPI schema
 - [ ] Generator template fix implemented
 - [ ] Provider regenerated with fix
 - [ ] End-to-end test: single `terraform apply` produces reachable VM
@@ -180,39 +177,45 @@ This document will be updated as each box is checked.
 Baseline behaviour of the unmodified generator + provider, reproduced
 end-to-end:
 
-1. Admin UI generated a Terraform config for a 2-vCPU / 8 GB RAM / 100 GB VM
-   in the `senior-dev-training-team33` project (single tenant, single VM).
+1. Admin UI generated a Terraform config for a 2-vCPU / 8 GB RAM / 100 GB
+   VM in the `senior-dev-training-team33` project (single tenant, single
+   VM).
 2. `terraform init` installed `waldur/waldur v0.0.8`.
 3. `terraform plan` resolved every data source (project, tenant, flavor,
    image, subnet, ssh key) successfully.
-4. `terraform apply` initially failed: `ram quota limit: 4096, requires 8192`.
-   Quota bumped via admin UI to 16 GB. Apply retried.
+4. `terraform apply` initially failed: `ram quota limit: 4096, requires
+   8192`. Quota bumped via admin UI to 16 GB. Apply retried.
 5. `terraform apply` succeeded in 1m 28s. Floating IP `193.40.157.74`
    assigned. VM in `ACTIVE` state.
 6. No security groups attached: the VM was unreachable on ports 22, 80,
    and ICMP — exactly as predicted by this analysis.
 7. Called `POST /api/openstack-instances/<uuid>/update_security_groups/`
-   directly with `ssh` + `web` — got `202 scheduled`.
-8. The instance record updated (`security_groups: [ssh, web]`), but the
-   underlying Neutron port stayed empty (`security_groups: []`).
-9. VM remained unreachable.
-10. `PUT /api/openstack-ports/<port-uuid>/` attempts returned 400/500 —
-    the port's REST representation does not expose a clean writable
-    `security_groups` field via the Waldur API.
-11. Opening the VM in the Waldur web UI showed a `Security groups` tab
-    split into **Resource** and **192.168.42.110** (the port IP). The
-    port-IP sub-tab was empty. Attaching the groups explicitly on the
-    port-IP sub-tab propagated to Neutron, and SSH immediately worked.
+   directly with `ssh` + `web` — got `202 scheduled`. The instance record
+   updated, but the port-level security groups stayed empty. SSH still
+   unreachable.
+8. Called `POST /api/openstack-ports/<port-uuid>/update_security_groups/`
+   directly with the same groups — got `202 scheduled`. This time the
+   port response body showed `[ssh, web]` attached. SSH became reachable.
+
+**Clarification on a mistake during investigation:**
+
+The initial (step 7) instance-level action call was in retrospect the
+wrong action to reach for reachability — it updates the instance-level
+record, not the Neutron port. The port-level action (step 8) is the one
+that matters for reachability. Both actions are first-class in
+`config.yaml`; both return `202`; they just affect different layers. This
+clarification corrects an earlier interpretation of these API calls in
+this document.
 
 **Conclusion from Step A:**
 
-The end-to-end user-facing workaround today requires a human to:
-(a) run `terraform apply`, (b) open the Waldur web UI, (c) navigate to
-the port-IP sub-tab of the VM's security groups, (d) attach groups
-manually, (e) save. The generator-level fix proposed in this document
-should collapse steps (b)–(e) into the generated Create function.
+Reachability requires the **port-level** `update_security_groups` action
+to have been called. Today this is a manual step — either through the
+Waldur web UI's port-IP sub-tab, through a direct `curl`, or through a
+separate admin tool. The generator fix should make the Create path emit
+this call automatically, removing the manual step entirely.
 
 The regenerated provider from the current main branch of this generator
-(commit `6344331` + Windows fix `fb60c37`) reproduces this behaviour
-identically. No upstream movement since 2026-02-12 means the bug is
-still open against current Registry.
+(commit `6344331` + Windows fix `fb60c37`) reproduces the baseline
+behaviour identically. No upstream movement since 2026-02-12 means the
+bug is still open against the current Registry.
