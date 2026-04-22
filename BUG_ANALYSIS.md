@@ -165,8 +165,54 @@ With the generator fix described here, the chain collapses to:
 - [x] Root cause identified in generator templates
 - [x] Reproduction confirmed against ETAIS (2026-04-22)
 - [x] Port-level behaviour verified separately
+- [x] Generator builds and runs on Windows (one path-separator fix required for `embed.FS`, see commit `fb60c37`)
+- [x] Regenerated provider compiles clean against the current Waldur OpenAPI schema
 - [ ] Generator template fix implemented
 - [ ] Provider regenerated with fix
 - [ ] End-to-end test: single `terraform apply` produces reachable VM
 
 This document will be updated as each box is checked.
+
+## Step A — baseline validation log
+
+**2026-04-22, ETAIS deployment:**
+
+Baseline behaviour of the unmodified generator + provider, reproduced
+end-to-end:
+
+1. Admin UI generated a Terraform config for a 2-vCPU / 8 GB RAM / 100 GB VM
+   in the `senior-dev-training-team33` project (single tenant, single VM).
+2. `terraform init` installed `waldur/waldur v0.0.8`.
+3. `terraform plan` resolved every data source (project, tenant, flavor,
+   image, subnet, ssh key) successfully.
+4. `terraform apply` initially failed: `ram quota limit: 4096, requires 8192`.
+   Quota bumped via admin UI to 16 GB. Apply retried.
+5. `terraform apply` succeeded in 1m 28s. Floating IP `193.40.157.74`
+   assigned. VM in `ACTIVE` state.
+6. No security groups attached: the VM was unreachable on ports 22, 80,
+   and ICMP — exactly as predicted by this analysis.
+7. Called `POST /api/openstack-instances/<uuid>/update_security_groups/`
+   directly with `ssh` + `web` — got `202 scheduled`.
+8. The instance record updated (`security_groups: [ssh, web]`), but the
+   underlying Neutron port stayed empty (`security_groups: []`).
+9. VM remained unreachable.
+10. `PUT /api/openstack-ports/<port-uuid>/` attempts returned 400/500 —
+    the port's REST representation does not expose a clean writable
+    `security_groups` field via the Waldur API.
+11. Opening the VM in the Waldur web UI showed a `Security groups` tab
+    split into **Resource** and **192.168.42.110** (the port IP). The
+    port-IP sub-tab was empty. Attaching the groups explicitly on the
+    port-IP sub-tab propagated to Neutron, and SSH immediately worked.
+
+**Conclusion from Step A:**
+
+The end-to-end user-facing workaround today requires a human to:
+(a) run `terraform apply`, (b) open the Waldur web UI, (c) navigate to
+the port-IP sub-tab of the VM's security groups, (d) attach groups
+manually, (e) save. The generator-level fix proposed in this document
+should collapse steps (b)–(e) into the generated Create function.
+
+The regenerated provider from the current main branch of this generator
+(commit `6344331` + Windows fix `fb60c37`) reproduces this behaviour
+identically. No upstream movement since 2026-02-12 means the bug is
+still open against current Registry.
