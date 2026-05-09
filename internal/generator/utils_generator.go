@@ -15,6 +15,7 @@ func (g *Generator) generateSharedUtils() error {
 		{"filters.go.tmpl", "filters.go"},
 		{"population.go.tmpl", "population.go"},
 		{"polling.go.tmpl", "polling.go"},
+		{"instance_cascade.go.tmpl", "instance_cascade.go"},
 	}
 
 	outputDir := filepath.Join(g.config.Generator.OutputDir, "internal", "sdk", "common")
@@ -22,7 +23,7 @@ func (g *Generator) generateSharedUtils() error {
 	for _, t := range templates {
 		err := g.RenderTemplate(
 			t.tmplName,
-			[]string{filepath.Join("templates", t.tmplName)},
+			[]string{"templates/" + t.tmplName},
 			nil,
 			outputDir,
 			t.fileName,

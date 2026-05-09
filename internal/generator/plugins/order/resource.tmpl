@@ -96,6 +96,95 @@
 	}
 	resp.Diagnostics.Append(data.CopyFrom(ctx, *apiResp)...)
 
+	{{- /* Order-plugin Create: the marketplace order payload (CreateAttributes)
+	       already includes fields like security_groups, ports, and floating_ips,
+	       so a follow-up RPC call for those would be redundant and (in the
+	       case of update_floating_ips) actually fails on payload shape. Skip
+	       any UpdateAction whose Param is already part of the order payload
+	       (CreateFields). The remaining actions — those that target fields not
+	       in the order payload — still get the post-create dispatch. */ -}}
+	{{- range $action := .UpdateActions }}
+	{{- $fieldFound := false }}
+	{{- $inCreatePayload := false }}
+	{{- $field := index $.ModelFields 0 }}
+	{{- range $.ModelFields }}
+	{{- if eq .Name $action.Param }}{{ $fieldFound = true }}{{ $field = . }}{{ end }}
+	{{- end }}
+	{{- range $.CreateFields }}
+	{{- if eq .Name $action.Param }}{{ $inCreatePayload = true }}{{ end }}
+	{{- end }}
+	{{- if and $fieldFound (not $inCreatePayload) }}
+	if !data.{{ $action.Param | title }}.IsNull() && !data.{{ $action.Param | title }}.IsUnknown() {
+		// Post-create: apply action-backed field set in plan via RPC action.
+		var postCreateReq{{ $action.Name | title }} {{ $.Name | title }}{{ $action.Name | title }}ActionRequest
+
+		{{- if eq $field.GoType "types.List" }}
+		resp.Diagnostics.Append(common.PopulateSliceField(ctx, data.{{ $action.Param | title }}, &postCreateReq{{ $action.Name | title }}.{{ $action.Param | title }})...)
+		{{- else if eq $field.GoType "types.Set" }}
+		resp.Diagnostics.Append(common.PopulateSetField(ctx, data.{{ $action.Param | title }}, &postCreateReq{{ $action.Name | title }}.{{ $action.Param | title }})...)
+		{{- else if eq $field.GoType "types.Object" }}
+		resp.Diagnostics.Append(common.PopulateOptionalObjectField(ctx, data.{{ $action.Param | title }}, &postCreateReq{{ $action.Name | title }}.{{ $action.Param | title }})...)
+		{{- else if eq $field.GoType "types.Map" }}
+		resp.Diagnostics.Append(common.PopulateMapField(ctx, data.{{ $action.Param | title }}, &postCreateReq{{ $action.Name | title }}.{{ $action.Param | title }})...)
+		{{- else }}
+		{{- template "fieldAssignment" dict "Field" $field "Target" (printf "postCreateReq%s" ($action.Name | title)) }}
+		{{- end }}
+
+		if resp.Diagnostics.HasError() {
+			return
+		}
+
+		if actionErr := r.client.{{ $action.Name | title }}(ctx, data.UUID.ValueString(), &postCreateReq{{ $action.Name | title }}); actionErr != nil {
+			resp.Diagnostics.AddError(
+				"RPC Action Failed on Create: {{ $action.Name }}",
+				"An error occurred while applying {{ $action.Name }} after create: "+actionErr.Error(),
+			)
+			return
+		}
+
+		if _, waitErr := common.WaitForResource(ctx, func(ctx context.Context) (*{{ $.Name | title }}Response, error) {
+			return r.client.Get(ctx, data.UUID.ValueString())
+		}, timeout); waitErr != nil {
+			resp.Diagnostics.AddError(
+				"Wait for post-create action failed: {{ $action.Name }}",
+				waitErr.Error(),
+			)
+			return
+		}
+	}
+	{{- end }}
+	{{- end }}
+
+	{{- /* Cascade security_groups to Neutron ports.
+	       The marketplace order's security_groups field updates the Waldur
+	       instance record but does not cascade to the underlying Neutron
+	       port — Neutron is what actually enforces traffic. For each port
+	       the new instance has, call the port-level update_security_groups
+	       action with the user's HCL security_groups (plus default, which
+	       Waldur attaches implicitly at the instance level). Without this
+	       cascade, an instance comes up unreachable even though the
+	       resource view shows the correct security groups. */ -}}
+	{{- if eq .Name "openstack_instance" }}
+	if !data.SecurityGroups.IsNull() && !data.SecurityGroups.IsUnknown() {
+		if err := common.CascadeInstanceSecurityGroupsToPorts(ctx, r.client.Client, data.UUID.ValueString(), data.SecurityGroups); err != nil {
+			resp.Diagnostics.AddError(
+				"Failed to cascade security groups to ports",
+				err.Error(),
+			)
+			return
+		}
+	}
+	{{- end }}
+
+	{{- if .UpdateActions }}
+	// Refresh resource state after any post-create actions so that the
+	// Terraform state reflects fields applied via RPC actions.
+	if refreshedResp, refreshErr := r.client.Get(ctx, data.UUID.ValueString()); refreshErr == nil {
+		apiResp = refreshedResp
+		resp.Diagnostics.Append(data.CopyFrom(ctx, *apiResp)...)
+	}
+	{{- end }}
+
 	// Resolve unknown attributes to explicit null values
 	r.resolveUnknownAttributes(&data)
 

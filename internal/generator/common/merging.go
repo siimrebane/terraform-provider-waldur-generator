@@ -20,7 +20,10 @@ func MergeFields(primary, secondary []FieldInfo) []FieldInfo {
 			// Preserve IsPathParam from primary - path params should keep their Required state
 			if existing.IsPathParam {
 				existing.ReadOnly = false // Path params are always writable
-			} else if f.ReadOnly {
+			} else if f.ReadOnly && !existing.OverrideWritable {
+				// Respect OverrideWritable: a config override explicitly
+				// marked this field as writable, so do not let a secondary
+				// (e.g. data source) source clobber it back to ReadOnly.
 				existing.ReadOnly = true
 			}
 			if f.ServerComputed {
@@ -129,8 +132,14 @@ func mergeOrderedFieldsRecursive(input, output []FieldInfo) []FieldInfo {
 				merged[idx] = existing
 			}
 		} else {
-			// Output-only fields are ReadOnly (Computed)
-			f.ReadOnly = true
+			// Output-only fields are ReadOnly (Computed) by default,
+			// unless a config override has explicitly marked the field
+			// as writable (OverrideWritable). In that case the author
+			// has declared the field is accepted by some RPC action or
+			// custom code path and must remain writable.
+			if !f.OverrideWritable {
+				f.ReadOnly = true
+			}
 			f.Required = false
 			merged = append(merged, f)
 			fieldIdx[f.Name] = len(merged) - 1

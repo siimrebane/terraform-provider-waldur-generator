@@ -119,6 +119,69 @@
 	apiResp = newResp
 	{{- end }}
 
+	{{- /* Apply action-backed fields (UpdateActions) that the plan specified.
+	       Waldur's create operation does not accept these fields — they must
+	       be applied via a separate RPC action after create. Without this
+	       block, any user-supplied value for an action-backed field
+	       (e.g. security_groups on an instance or port) is silently dropped. */ -}}
+	{{- range $action := .UpdateActions }}
+	{{- $fieldFound := false }}
+	{{- $field := index $.ModelFields 0 }}
+	{{- range $.ModelFields }}
+	{{- if eq .Name $action.Param }}{{ $fieldFound = true }}{{ $field = . }}{{ end }}
+	{{- end }}
+	{{- if $fieldFound }}
+	if !data.{{ $action.Param | title }}.IsNull() && !data.{{ $action.Param | title }}.IsUnknown() {
+		// Post-create: apply action-backed field set in plan via RPC action.
+		var postCreateReq{{ $action.Name | title }} {{ $.Name | title }}{{ $action.Name | title }}ActionRequest
+
+		{{- if eq $field.GoType "types.List" }}
+		resp.Diagnostics.Append(common.PopulateSliceField(ctx, data.{{ $action.Param | title }}, &postCreateReq{{ $action.Name | title }}.{{ $action.Param | title }})...)
+		{{- else if eq $field.GoType "types.Set" }}
+		resp.Diagnostics.Append(common.PopulateSetField(ctx, data.{{ $action.Param | title }}, &postCreateReq{{ $action.Name | title }}.{{ $action.Param | title }})...)
+		{{- else if eq $field.GoType "types.Object" }}
+		resp.Diagnostics.Append(common.PopulateOptionalObjectField(ctx, data.{{ $action.Param | title }}, &postCreateReq{{ $action.Name | title }}.{{ $action.Param | title }})...)
+		{{- else if eq $field.GoType "types.Map" }}
+		resp.Diagnostics.Append(common.PopulateMapField(ctx, data.{{ $action.Param | title }}, &postCreateReq{{ $action.Name | title }}.{{ $action.Param | title }})...)
+		{{- else }}
+		{{- template "fieldAssignment" dict "Field" $field "Target" (printf "postCreateReq%s" ($action.Name | title)) }}
+		{{- end }}
+
+		if resp.Diagnostics.HasError() {
+			return
+		}
+
+		if actionErr := r.client.{{ $action.Name | title }}(ctx, data.UUID.ValueString(), &postCreateReq{{ $action.Name | title }}); actionErr != nil {
+			resp.Diagnostics.AddError(
+				"RPC Action Failed on Create: {{ $action.Name }}",
+				"An error occurred while applying {{ $action.Name }} after create: "+actionErr.Error(),
+			)
+			return
+		}
+
+		{{- if not $.SkipPolling }}
+		if _, waitErr := common.WaitForResource(ctx, func(ctx context.Context) (*{{ $.Name | title }}Response, error) {
+			return r.client.Get(ctx, data.UUID.ValueString())
+		}, createTimeout); waitErr != nil {
+			resp.Diagnostics.AddError(
+				"Wait for post-create action failed: {{ $action.Name }}",
+				waitErr.Error(),
+			)
+			return
+		}
+		{{- end }}
+	}
+	{{- end }}
+	{{- end }}
+
+	{{- if .UpdateActions }}
+	// Refresh resource state after any post-create actions so that the
+	// Terraform state reflects fields applied via RPC actions.
+	if refreshedResp, refreshErr := r.client.Get(ctx, data.UUID.ValueString()); refreshErr == nil {
+		apiResp = refreshedResp
+	}
+	{{- end }}
+
 	resp.Diagnostics.Append(data.CopyFrom(ctx, *apiResp)...)
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
 	{{- else }}
