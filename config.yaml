@@ -148,6 +148,10 @@ resources:
         operation: "openstack_instances_update_floating_ips"
         param: "floating_ips"
         compare_key: "floating_ips"
+      change_flavor:
+        operation: "openstack_instances_change_flavor"
+        param: "flavor"
+        compare_key: "flavor"
     set_fields:
       # security_groups is applied after create via the
       # update_security_groups action. Its nested fields appear readOnly
