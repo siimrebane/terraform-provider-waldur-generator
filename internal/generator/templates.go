@@ -178,6 +178,22 @@ func GetFuncMap() template.FuncMap {
 				isPointer = false
 			}
 
+			// Same treatment for maps whose values are numbers (e.g. the
+			// `future_prices` and `quotas` fields on marketplace plans and
+			// public offerings). The Waldur API returns these values as
+			// JSON numbers in some responses and as quoted strings in
+			// others; the FlexibleNumber wrapper handles both.
+			if f.Type == common.OpenAPITypeObject && f.GoType == common.TFTypeMap &&
+				f.ItemType == common.OpenAPITypeNumber &&
+				(suffix == "Response" || pkgName == "common") {
+				if pkgName != "common" {
+					sdkType = "map[string]common.FlexibleNumber"
+				} else {
+					sdkType = "map[string]FlexibleNumber"
+				}
+				isPointer = false
+			}
+
 			if isPointer {
 				return "*" + sdkType
 			}
