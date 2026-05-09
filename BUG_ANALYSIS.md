@@ -171,26 +171,67 @@ here, the chain collapses to:
       generated `resource.go` for both instance (actions:
       `update_floating_ips`, `update_ports`, `update_security_groups`)
       and port (`update_security_groups`)
-- [~] Schema gap partially addressed. Added:
+- [x] **Schema gap closed.** Three fixes:
       * `OverrideWritable` flag on `FieldInfo` that the extraction sets
         when a config override has `optional: true` or `required: true`
-      * Extraction now clears `ReadOnly` when Optional/Required override
-        is set
-      * Order-plugin merge (`mergeOrderedFieldsRecursive`) now preserves
+      * Extraction clears `ReadOnly` when Optional/Required override is
+        set
+      * Order-plugin merge (`mergeOrderedFieldsRecursive`) preserves
         `OverrideWritable` fields from being forced to ReadOnly when
         they appear only in output
-      * `config.yaml` overrides added for `security_groups.url` and
-        `security_groups.name` on both `openstack_instance` and
-        `openstack_port`
-      Verified at the modelFields level (just before template render)
-      that `security_groups[*].url` now has `ReadOnly=false`,
-      `OverrideWritable=true`, `ServerComputed=true`. However, the
-      generated schema still emits `Computed: true` (no `Optional: true`)
-      for this field — there is one more `ReadOnly`-forcing path in the
-      rendering pipeline that has not yet been identified. The fix is
-      structurally in place; one more site needs tracing.
-- [ ] End-to-end test: single `terraform apply` produces reachable VM
-      (depends on the last schema render path being fixed)
+      * Same OverrideWritable check added in the data-source merge
+        (`MergeFields`, line 23) — the data-source pass was the last
+        site that clobbered ReadOnly back to true after PrepareData
+        finished. (commit `2f842fe`)
+      `config.yaml` overrides added for `security_groups.url` and
+      `security_groups.name` on both `openstack_instance` and
+      `openstack_port`. Generated schema now emits
+      `Optional: true, Computed: true` for the nested attributes, so the
+      HCL pattern `security_groups = [{ url = "..." }]` validates.
+- [x] **Order-plugin Create now skips redundant post-create dispatch.**
+      For fields already in the order payload (CreateFields), the
+      post-create UpdateAction was both redundant and broken — for
+      `update_floating_ips` the request type's `MarshalJSON` produces a
+      bare array but the API expects a dictionary, which aborted the
+      dispatch loop. (commit `86c81a4`)
+- [x] **Port-level security_groups cascade.** New helper
+      `CascadeInstanceSecurityGroupsToPorts` in `internal/sdk/common/`
+      that, after a successful instance Create, fetches the instance's
+      ports and POSTs the user's HCL `security_groups` (plus the
+      tenant's `default` group) to
+      `/api/openstack-ports/{uuid}/update_security_groups/` for each
+      port. This is the action that actually propagates to the
+      Neutron port and therefore makes the VM reachable. (commit
+      `86c81a4`)
+- [x] **End-to-end test passes (2026-05-09):**
+      * Throwaway project `test-project-3`, tenant
+        `test-project-3-tenant-1`, fresh `terraform apply` against the
+        local fixed provider.
+      * Instance level: `[web, rdp, ping, ssh]` (the user's HCL list)
+      * Port level: **`[default, web, rdp, ping, ssh]`** (cascade
+        added default and propagated everything)
+      * SSH reachable on first apply with no manual web-UI step.
+
+## Remaining (smaller) items
+
+- [ ] **Default group missing from instance-level record.** When the
+      order payload contains a `security_groups` list, Waldur attaches
+      only those groups at the instance level — `default` is not added
+      automatically (it would be if the field were omitted). The port
+      cascade adds it correctly, so reachability is fine; the
+      inconsistency is purely cosmetic in the Resource view of the
+      Waldur web UI. Two ways to address: (a) append the tenant's
+      default group to the order payload before submission, or (b) call
+      instance-level `update_security_groups` after create with default
+      appended. (a) is one extra GET in the order plugin's Create.
+- [ ] **Marshalling shape of `update_floating_ips`.** The
+      `OpenStackInstanceUpdateFloatingIpsActionRequest` MarshalJSON
+      currently emits a bare array; the API expects
+      `{"floating_ips": [...]}`. The redundant-skip change above
+      side-steps this for the order plugin (the dispatch is no longer
+      issued), but the same shape will still bite the standard plugin
+      and the Update path. Worth fixing at the marshaller level so
+      every caller is correct.
 
 This document will be updated as each box is checked.
 
