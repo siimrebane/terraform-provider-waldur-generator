@@ -68,14 +68,21 @@ func CascadeInstanceSecurityGroupsToPorts(
 		return nil
 	}
 
-	// Resolve the tenant's "default" security group and append it.
+	// Resolve the tenant's "default" security group and append it to the
+	// port-level set only. We deliberately do NOT touch the instance
+	// record here — the Waldur "Resource" tab should reflect exactly what
+	// the user wrote in HCL, not what the platform adds underneath.
+	// Adding default to the instance record after Create would make the
+	// returned set's length differ from the plan and Terraform would
+	// reject the apply with a "provider produced inconsistent result"
+	// error.
 	defaultURL := resolveDefaultSecurityGroupURL(ctx, c, instance.Tenant)
 	allURLs := urls
 	if defaultURL != "" && !containsString(allURLs, defaultURL) {
 		allURLs = append(allURLs, defaultURL)
 	}
 
-	// Cascade to every port.
+	// Cascade to every port (this is what Neutron actually enforces).
 	for _, p := range instance.Ports {
 		if p.URL == nil {
 			continue

@@ -212,18 +212,37 @@ here, the chain collapses to:
         added default and propagated everything)
       * SSH reachable on first apply with no manual web-UI step.
 
+## Design decision: don't touch instance-level security_groups
+
+A short experiment tried adding `default` to the instance-level
+`security_groups` record (so the Waldur "Resource" tab matched the
+port-level set). It triggered Terraform's "provider produced
+inconsistent result after apply" check: the user's plan had N groups,
+the apply returned N+1, Terraform refused.
+
+The correct semantics turn out to be:
+
+- **Instance level (Resource tab) = whatever the user wrote in HCL.**
+  Source of truth is the plan. Don't mutate it from the provider.
+- **Port level (Neutron) = user's HCL plus `default`.** Default is
+  required for outbound DNS/HTTP/etc. and Waldur does not add it
+  automatically when the order payload supplies a non-empty
+  `security_groups`. The cascade adds it transparently.
+
+Verified end-to-end against ETAIS on 2026-05-09: a fresh
+`terraform apply` with `security_groups = [{url = "ssh"}, {url =
+"ping"}, {url = "web"}]` produces:
+
+- Instance level: `[ssh, ping, web]` (matches plan exactly)
+- Port level: `[default, ssh, ping, web]` (cascade added default)
+- `apt update` and other outbound traffic from the VM works.
+
+Terraform sees a clean plan→apply diff (no inconsistency error),
+and the VM is reachable AND can reach out — both layers behave
+correctly without manual intervention.
+
 ## Remaining (smaller) items
 
-- [ ] **Default group missing from instance-level record.** When the
-      order payload contains a `security_groups` list, Waldur attaches
-      only those groups at the instance level — `default` is not added
-      automatically (it would be if the field were omitted). The port
-      cascade adds it correctly, so reachability is fine; the
-      inconsistency is purely cosmetic in the Resource view of the
-      Waldur web UI. Two ways to address: (a) append the tenant's
-      default group to the order payload before submission, or (b) call
-      instance-level `update_security_groups` after create with default
-      appended. (a) is one extra GET in the order plugin's Create.
 - [ ] **Marshalling shape of `update_floating_ips`.** The
       `OpenStackInstanceUpdateFloatingIpsActionRequest` MarshalJSON
       currently emits a bare array; the API expects
