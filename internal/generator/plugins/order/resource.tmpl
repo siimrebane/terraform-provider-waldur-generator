@@ -152,6 +152,35 @@
 	// These actions are triggered when their corresponding specific fields change.
 	{{- range $action := .UpdateActions }}
 	if !data.{{ $action.Param | title }}.Equal(state.{{ $action.Param | title }}) {
+		{{- if and (eq $.Name "openstack_instance") (eq $action.Name "change_flavor") }}
+		// change_flavor is special: Waldur requires the instance to be
+		// SHUTOFF before the flavor change can succeed. Going through
+		// the generic "POST action then wait" path would fail against
+		// any running instance. The helper does stop -> change_flavor
+		// -> start (preserving the instance's previous lifecycle
+		// position) and snapshots/restores the instance-level
+		// security_groups around the restart, so a student who edits
+		// `flavor = "..."` and runs apply gets an in-place resize
+		// instead of a destroy-and-recreate.
+		if err := common.ChangeInstanceFlavorWithStopStart(
+			ctx,
+			r.client.Client,
+			data.UUID.ValueString(),
+			data.{{ $action.Param | title }}.ValueString(),
+			updateTimeout,
+		); err != nil {
+			resp.Diagnostics.AddError("change_flavor failed", err.Error())
+			return
+		}
+		// Refresh state from the post-change instance.
+		afterResp, getErr := r.client.Get(ctx, data.UUID.ValueString())
+		if getErr != nil {
+			resp.Diagnostics.AddError("Read instance after change_flavor", getErr.Error())
+			return
+		}
+		resp.Diagnostics.Append(data.CopyFrom(ctx, *afterResp)...)
+		state = data
+		{{- else }}
 		// Convert Terraform value to API payload for the specific action
 		var req {{ $.Name | title }}{{ $action.Name | title }}ActionRequest
 		{{- $field := index $.ModelFields 0 }}
@@ -189,6 +218,7 @@
 		}
 		resp.Diagnostics.Append(data.CopyFrom(ctx, *apiResp)...)
 		state = data // Update local state to avoid repeated action calls if multiple fields changed (though actions are usually 1-to-1)
+		{{- end }}
 	}
 	{{- end }}
 

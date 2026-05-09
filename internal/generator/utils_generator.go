@@ -15,6 +15,7 @@ func (g *Generator) generateSharedUtils() error {
 		{"filters.go.tmpl", "filters.go"},
 		{"population.go.tmpl", "population.go"},
 		{"polling.go.tmpl", "polling.go"},
+		{"instance_change_flavor.go.tmpl", "instance_change_flavor.go"},
 	}
 
 	outputDir := filepath.Join(g.config.Generator.OutputDir, "internal", "sdk", "common")

@@ -148,6 +148,10 @@ resources:
         operation: "openstack_instances_update_floating_ips"
         param: "floating_ips"
         compare_key: "floating_ips"
+      change_flavor:
+        operation: "openstack_instances_change_flavor"
+        param: "flavor"
+        compare_key: "flavor"
     actions:
       - "start"
       - "stop"
